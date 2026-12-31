@@ -4,7 +4,8 @@
  *
  * スクリプト プロパティ(任意):
  *   SHEET         … 記録するシート名のもと(省略時は「出没記録」)。
- *                   記録は見た日時の年ごとに「出没記録_2025」のようなシートに分けて書く(なければ作る)。
+ *                   記録は見た日時の年ごとに「出没記録_2026」のようなシートに分けて書く(なければ作る)。
+ *                   FIRST_YEAR より前の記録は FIRST_YEAR のシートに入れる。
  *                   読み込みは「出没記録」と「出没記録_YYYY」をすべて合わせて返す。
  *   ※ これまでの「出没記録」シートの行は、エディタで splitByYear を1回実行すると年ごとのシートへ移る。
  *   PHOTO_FOLDER  … 写真を保存するGoogleドライブのフォルダID(省略時は初回に「伊手鳥獣マップ写真」を作って記録する)
@@ -13,6 +14,8 @@
  * 削除は、投稿した端末だけが持つ削除キーで行う(管理者はシートの「状態」列に「削除」と書けば非表示にできる)。
  */
 const SHEET_DEFAULT = '出没記録';
+// 年ごとのシートはこの年から。これより前の記録(過去の調査データ)はこの年のシートにまとめる
+const FIRST_YEAR = 2026;
 const HEADERS = ['id', '見た日時', '動物', '動物名(その他)', '内容', '頭数', '集落', '地目', 'fid',
   'lat', 'lng', 'メモ', '写真ID', '投稿者', '登録日時', '状態', '削除キー'];
 const PUBLIC = HEADERS.filter(h => h !== '削除キー');
@@ -58,7 +61,8 @@ function headOf_(sh) {
 /** 見た日時の年(「2025-06-01 10:00」→「2025」)。読めなければ今年 */
 function yearOf_(at) {
   const m = /^(\d{4})/.exec(String(at || ''));
-  return m ? m[1] : String(new Date().getFullYear());
+  const y = m ? +m[1] : new Date().getFullYear();
+  return String(Math.max(y, FIRST_YEAR));
 }
 
 /** 記録の入っているシート:「出没記録」と「出没記録_YYYY」 */
@@ -68,22 +72,28 @@ function recordSheets_() {
     .filter(sh => re.test(sh.getName()))
     .map(sh => {
       const { head } = headOf_(sh);
+      const ym = /_(\d{4})$/.exec(sh.getName());
       const n = sh.getLastRow() - 1;
       const vals = n > 0 ? sh.getRange(2, 1, n, head.length).getDisplayValues() : [];
-      return { sh, head, vals };
+      return { sh, head, vals, year: ym ? ym[1] : '' };
     });
 }
 
 /** GET …/exec  → 削除されていない記録の一覧 */
 function doGet(e) {
   try {
-    const rows = [];
-    for (const { head, vals } of recordSheets_()) {
-      const iState = head.indexOf('状態'), iId = head.indexOf('id');
-      vals.filter(v => v[iId] && v[iState] !== '削除')
-        .forEach(v => rows.push(Object.fromEntries(PUBLIC.map(h => [h, head.indexOf(h) < 0 ? '' : v[head.indexOf(h)]]))));
+    const rows = [], years = new Set();
+    for (const { head, vals, year } of recordSheets_()) {
+      if (year) years.add(year);
+      const iState = head.indexOf('状態'), iId = head.indexOf('id'), iAt = head.indexOf('見た日時');
+      vals.filter(v => v[iId] && v[iState] !== '削除').forEach(v => {
+        const o = Object.fromEntries(PUBLIC.map(h => [h, head.indexOf(h) < 0 ? '' : v[head.indexOf(h)]]));
+        o['年'] = year || yearOf_(v[iAt]);   // どの年のシート(レイヤー)に入っているか
+        years.add(o['年']);
+        rows.push(o);
+      });
     }
-    return out_({ ok: true, rows });
+    return out_({ ok: true, rows, years: Array.from(years).sort() });
   } catch (err) {
     return out_({ ok: false, error: String(err.message || err) });
   }
@@ -144,7 +154,9 @@ function add_(body, lock) {
   const range = sh.getRange(sh.getLastRow() + 1, 1, 1, head.length);
   range.setNumberFormat('@');  // 日付などが勝手に変換されないよう文字列で書く
   range.setValues([head.map(h => row[h] == null ? '' : String(row[h]))]);
-  return { ok: true, row: Object.fromEntries(PUBLIC.map(h => [h, row[h]])) };
+  const pub = Object.fromEntries(PUBLIC.map(h => [h, row[h]]));
+  pub['年'] = yearOf_(row['見た日時']);
+  return { ok: true, row: pub };
 }
 
 function del_(body, lock) {
@@ -190,30 +202,50 @@ function setup() {
 }
 
 /**
- * これまでの「出没記録」シートの行を、見た日時の年ごとのシート(出没記録_2023 など)へ移す。
- * エディタで関数 splitByYear を選んで1回「実行」する。何度実行しても同じ id は二重に入らない。
- * 移し終えた行は元のシートから消す(見出し行は残す)。
+ * 年ごとのシートを整える。エディタで関数 splitByYear を選んで1回「実行」する。
+ *  - 「出没記録」シートの行を、見た日時の年のシート(FIRST_YEAR より前は FIRST_YEAR)へ移す
+ *  - FIRST_YEAR より前の年のシート(出没記録_2023 など)があれば、その行も FIRST_YEAR へ移してシートを消す
+ *  - FIRST_YEAR から来年までのシートを用意する(例: 2026年なら 出没記録_2026 と 出没記録_2027)
+ * 何度実行しても、同じ id は二重に入らない。
  */
 function splitByYear() {
-  const { sh, head } = sheet_();
-  const n = sh.getLastRow() - 1;
-  if (n < 1) { Logger.log('移す行はありません'); return; }
-  const vals = sh.getRange(2, 1, n, head.length).getDisplayValues();
-  const iId = head.indexOf('id'), iAt = head.indexOf('見た日時');
-  const byYear = {};
-  vals.forEach(v => { if (v.join('') !== '') (byYear[yearOf_(v[iAt])] = byYear[yearOf_(v[iAt])] || []).push(v); });
-  for (const y of Object.keys(byYear).sort()) {
-    const t = sheet_(base_() + '_' + y);
-    const tn = t.sh.getLastRow() - 1;
-    const have = new Set(tn > 0 ? t.sh.getRange(2, t.head.indexOf('id') + 1, tn, 1).getDisplayValues().map(r => r[0]) : []);
-    const rows = byYear[y].filter(v => !have.has(v[iId])).map(v => t.head.map(h => head.indexOf(h) < 0 ? '' : v[head.indexOf(h)]));
-    if (rows.length) {
-      const r = t.sh.getRange(t.sh.getLastRow() + 1, 1, rows.length, t.head.length);
-      r.setNumberFormat('@');
-      r.setValues(rows);
+  const ss = SpreadsheetApp.getActiveSpreadsheet(), base = base_();
+  const moveRows = (src, head, vals) => {
+    const iId = head.indexOf('id'), iAt = head.indexOf('見た日時');
+    const byYear = {};
+    vals.forEach(v => { if (v.join('') !== '') (byYear[yearOf_(v[iAt])] = byYear[yearOf_(v[iAt])] || []).push(v); });
+    for (const y of Object.keys(byYear).sort()) {
+      const t = sheet_(base + '_' + y);
+      const tn = t.sh.getLastRow() - 1;
+      const have = new Set(tn > 0 ? t.sh.getRange(2, t.head.indexOf('id') + 1, tn, 1).getDisplayValues().map(r => r[0]) : []);
+      const rows = byYear[y].filter(v => !have.has(v[iId])).map(v => t.head.map(h => head.indexOf(h) < 0 ? '' : v[head.indexOf(h)]));
+      if (rows.length) {
+        const r = t.sh.getRange(t.sh.getLastRow() + 1, 1, rows.length, t.head.length);
+        r.setNumberFormat('@');
+        r.setValues(rows);
+      }
+      Logger.log(src + ' → ' + base + '_' + y + ': ' + rows.length + '行');
     }
-    Logger.log(y + '年: ' + rows.length + '行を移しました');
+  };
+  // 元のシート
+  const b = ss.getSheetByName(base);
+  if (b) {
+    const { sh, head } = headOf_(b);
+    const n = sh.getLastRow() - 1;
+    if (n > 0) {
+      moveRows(base, head, sh.getRange(2, 1, n, head.length).getDisplayValues());
+      sh.getRange(2, 1, n, sh.getLastColumn()).clearContent();
+    }
   }
-  sh.getRange(2, 1, n, sh.getLastColumn()).clearContent();
-  Logger.log('元のシートの記録を消しました(見出しは残っています)');
+  // FIRST_YEAR より前の年のシート
+  for (const t of recordSheets_()) {
+    if (t.year && +t.year < FIRST_YEAR) {
+      moveRows(t.sh.getName(), t.head, t.vals);
+      ss.deleteSheet(t.sh);
+      Logger.log(t.sh.getName() + ' を消しました');
+    }
+  }
+  // FIRST_YEAR から来年までのシート
+  for (let y = FIRST_YEAR; y <= new Date().getFullYear() + 1; y++) sheet_(base + '_' + y);
+  Logger.log('完了');
 }

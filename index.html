@@ -203,7 +203,7 @@ const store={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.
 document.title=CFG.TITLE;$("#title").textContent=CFG.TITLE;$("#subtitle").textContent=CFG.SUBTITLE;
 $("#demo").hidden=!!API;
 
-let state={on:new Set(SPECIES.map(s=>s.k)),period:store.get("ide-period","30"),rows:[],yoff:new Set(store.get("ide-yoff",[]))};   // yoff: 表示しない年
+let state={on:new Set(SPECIES.map(s=>s.k)),period:store.get("ide-period","30"),rows:[],years:[],yoff:new Set(store.get("ide-yoff",[]))};   // yoff: 表示しない年
 const myKeys=()=>store.get("ide-keys",{});   // 自分が投稿した記録の id → 削除キー
 
 /* ---------- 絞り込み ---------- */
@@ -285,9 +285,9 @@ yearCtl.addTo(map);
 function buildYears(){
   const box=$("#years");if(!box)return;
   const cnt={};for(const r of state.rows)if(r.yr)cnt[r.yr]=(cnt[r.yr]||0)+1;
-  const ys=Object.keys(cnt).sort().reverse();
+  const ys=[...new Set([...state.years,...Object.keys(cnt)])].sort().reverse();   // 空のシート(来年など)も出す
   box.hidden=ys.length<1;
-  box.innerHTML=`<b>年ごとの表示</b>`+ys.map(y=>`<label><input type="checkbox" data-y="${y}" ${state.yoff.has(y)?"":"checked"}>${y}年<small>${cnt[y]}</small></label>`).join("")
+  box.innerHTML=`<b>年ごとのレイヤー</b>`+ys.map(y=>`<label><input type="checkbox" data-y="${y}" ${state.yoff.has(y)?"":"checked"}>${y}年<small>${cnt[y]||0}</small></label>`).join("")
     +(ys.length>1?`<label class="yall"><input type="checkbox" data-y="*" ${ys.every(y=>!state.yoff.has(y))?"checked":""}>すべての年</label>`:"");
   box.querySelectorAll("input").forEach(i=>i.onchange=()=>{
     const y=i.dataset.y;
@@ -302,7 +302,7 @@ function buildYears(){
 function fromApi(o){   // シートの1行 → 画面で使う形
   const at=String(o["見た日時"]||"").replace(" ","T");
   return {id:o.id,sp:SPK[o["動物"]]||"other",spOther:o["動物名(その他)"]||"",kind:o["内容"]||"",n:+o["頭数"]||0,
-    atMs:new Date(at).getTime()||0,yr:(String(o["見た日時"]||"").match(/^\d{4}/)||[""])[0],ku:o["集落"]||"",m:o["地目"]||"",fid:o.fid||"",lat:+o.lat,lng:+o.lng,
+    atMs:new Date(at).getTime()||0,yr:String(o["年"]||(String(o["見た日時"]||"").match(/^\d{4}/)||[""])[0]),ku:o["集落"]||"",m:o["地目"]||"",fid:o.fid||"",lat:+o.lat,lng:+o.lng,
     note:o["メモ"]||"",photo:o["写真ID"]||"",who:o["投稿者"]||""};
 }
 function visibleRows(){
@@ -360,7 +360,7 @@ async function load(){
   try{
     const res=await fetch(API,{cache:"no-store"});const j=await res.json();
     if(!j.ok)throw new Error(j.error||"error");
-    state.rows=j.rows.map(fromApi).filter(r=>isFinite(r.lat)&&isFinite(r.lng));render();
+    state.years=(j.years||[]).map(String);state.rows=j.rows.map(fromApi).filter(r=>isFinite(r.lat)&&isFinite(r.lng));render();
     const d=new Date();$("#authNote").textContent=`${pad(d.getHours())}:${pad(d.getMinutes())} に更新。投稿した内容はこの地図を開く全員に見えます。`;
   }catch(e){$("#authNote").textContent="記録を読み込めませんでした。電波の良い場所でページを開き直してください。"}
 }
