@@ -3,7 +3,10 @@
  * 記録用のスプレッドシートで「拡張機能 → Apps Script」を開き、中身を消してこのファイルを貼り付ける。
  *
  * スクリプト プロパティ(任意):
- *   SHEET         … 記録するシート名(省略時は「出没記録」。なければ作る)
+ *   SHEET         … 記録するシート名のもと(省略時は「出没記録」)。
+ *                   記録は見た日時の年ごとに「出没記録_2025」のようなシートに分けて書く(なければ作る)。
+ *                   読み込みは「出没記録」と「出没記録_YYYY」をすべて合わせて返す。
+ *   ※ これまでの「出没記録」シートの行は、エディタで splitByYear を1回実行すると年ごとのシートへ移る。
  *   PHOTO_FOLDER  … 写真を保存するGoogleドライブのフォルダID(省略時は初回に「伊手鳥獣マップ写真」を作って記録する)
  *
  * 認証はまだ付けていない。URLを知っている人は誰でも読み書きできる。
@@ -23,11 +26,20 @@ function out_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
 
-function sheet_() {
+function base_() {
+  return PropertiesService.getScriptProperties().getProperty('SHEET') || SHEET_DEFAULT;
+}
+
+/** 名前を指定してシートを用意する(なければ見出しつきで作る)。name 省略時は元のシート */
+function sheet_(name) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const name = PropertiesService.getScriptProperties().getProperty('SHEET') || SHEET_DEFAULT;
+  name = name || base_();
   let sh = ss.getSheetByName(name);
   if (!sh) sh = ss.insertSheet(name);
+  return headOf_(sh);
+}
+
+function headOf_(sh) {
   const lastCol = Math.max(sh.getLastColumn(), 1);
   const head = sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(String);
   if (head.every(h => !h)) {
@@ -43,21 +55,34 @@ function sheet_() {
   return { sh, head };
 }
 
-function readAll_() {
-  const { sh, head } = sheet_();
-  const n = sh.getLastRow() - 1;
-  const vals = n > 0 ? sh.getRange(2, 1, n, head.length).getDisplayValues() : [];
-  return { sh, head, vals };
+/** 見た日時の年(「2025-06-01 10:00」→「2025」)。読めなければ今年 */
+function yearOf_(at) {
+  const m = /^(\d{4})/.exec(String(at || ''));
+  return m ? m[1] : String(new Date().getFullYear());
+}
+
+/** 記録の入っているシート:「出没記録」と「出没記録_YYYY」 */
+function recordSheets_() {
+  const base = base_(), re = new RegExp('^' + base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_\\d{4})?$');
+  return SpreadsheetApp.getActiveSpreadsheet().getSheets()
+    .filter(sh => re.test(sh.getName()))
+    .map(sh => {
+      const { head } = headOf_(sh);
+      const n = sh.getLastRow() - 1;
+      const vals = n > 0 ? sh.getRange(2, 1, n, head.length).getDisplayValues() : [];
+      return { sh, head, vals };
+    });
 }
 
 /** GET …/exec  → 削除されていない記録の一覧 */
 function doGet(e) {
   try {
-    const { head, vals } = readAll_();
-    const iState = head.indexOf('状態'), iId = head.indexOf('id');
-    const rows = vals
-      .filter(v => v[iId] && v[iState] !== '削除')
-      .map(v => Object.fromEntries(PUBLIC.map(h => [h, v[head.indexOf(h)]])));
+    const rows = [];
+    for (const { head, vals } of recordSheets_()) {
+      const iState = head.indexOf('状態'), iId = head.indexOf('id');
+      vals.filter(v => v[iId] && v[iState] !== '削除')
+        .forEach(v => rows.push(Object.fromEntries(PUBLIC.map(h => [h, head.indexOf(h) < 0 ? '' : v[head.indexOf(h)]]))));
+    }
     return out_({ ok: true, rows });
   } catch (err) {
     return out_({ ok: false, error: String(err.message || err) });
@@ -115,7 +140,7 @@ function add_(body, lock) {
     '削除キー': key.slice(0, 64),
   };
   lock.waitLock(10000);
-  const { sh, head } = sheet_();
+  const { sh, head } = sheet_(base_() + '_' + yearOf_(row['見た日時']));
   const range = sh.getRange(sh.getLastRow() + 1, 1, 1, head.length);
   range.setNumberFormat('@');  // 日付などが勝手に変換されないよう文字列で書く
   range.setValues([head.map(h => row[h] == null ? '' : String(row[h]))]);
@@ -124,10 +149,14 @@ function add_(body, lock) {
 
 function del_(body, lock) {
   lock.waitLock(10000);
-  const { sh, head, vals } = readAll_();
-  const iId = head.indexOf('id'), iKey = head.indexOf('削除キー'), iState = head.indexOf('状態'), iPhoto = head.indexOf('写真ID');
-  const k = vals.findIndex(v => v[iId] === String(body.id));
-  if (k < 0) return { ok: false, error: '記録が見つかりません' };
+  let hit = null;
+  for (const t of recordSheets_()) {
+    const k = t.vals.findIndex(v => v[t.head.indexOf('id')] === String(body.id));
+    if (k >= 0) { hit = Object.assign({ k }, t); break; }
+  }
+  if (!hit) return { ok: false, error: '記録が見つかりません' };
+  const { sh, head, vals, k } = hit;
+  const iKey = head.indexOf('削除キー'), iState = head.indexOf('状態'), iPhoto = head.indexOf('写真ID');
   if (!body.key || vals[k][iKey] !== String(body.key)) return { ok: false, error: 'この端末から投稿した記録ではないため削除できません' };
   sh.getRange(k + 2, iState + 1).setValue('削除');
   if (vals[k][iPhoto]) { try { DriveApp.getFileById(vals[k][iPhoto]).setTrashed(true); } catch (_) {} }
@@ -154,8 +183,37 @@ function savePhoto_(dataUrl, id) {
   return file.getId();
 }
 
-/** 初回だけエディタで実行して、シート・写真フォルダの作成とドライブの権限承認を済ませる */
+/** 初回だけエディタで実行して、写真フォルダの作成とドライブの権限承認を済ませる */
 function setup() {
-  sheet_();
+  sheet_(base_() + '_' + new Date().getFullYear());
   Logger.log('写真フォルダ: ' + photoFolder_().getUrl());
+}
+
+/**
+ * これまでの「出没記録」シートの行を、見た日時の年ごとのシート(出没記録_2023 など)へ移す。
+ * エディタで関数 splitByYear を選んで1回「実行」する。何度実行しても同じ id は二重に入らない。
+ * 移し終えた行は元のシートから消す(見出し行は残す)。
+ */
+function splitByYear() {
+  const { sh, head } = sheet_();
+  const n = sh.getLastRow() - 1;
+  if (n < 1) { Logger.log('移す行はありません'); return; }
+  const vals = sh.getRange(2, 1, n, head.length).getDisplayValues();
+  const iId = head.indexOf('id'), iAt = head.indexOf('見た日時');
+  const byYear = {};
+  vals.forEach(v => { if (v.join('') !== '') (byYear[yearOf_(v[iAt])] = byYear[yearOf_(v[iAt])] || []).push(v); });
+  for (const y of Object.keys(byYear).sort()) {
+    const t = sheet_(base_() + '_' + y);
+    const tn = t.sh.getLastRow() - 1;
+    const have = new Set(tn > 0 ? t.sh.getRange(2, t.head.indexOf('id') + 1, tn, 1).getDisplayValues().map(r => r[0]) : []);
+    const rows = byYear[y].filter(v => !have.has(v[iId])).map(v => t.head.map(h => head.indexOf(h) < 0 ? '' : v[head.indexOf(h)]));
+    if (rows.length) {
+      const r = t.sh.getRange(t.sh.getLastRow() + 1, 1, rows.length, t.head.length);
+      r.setNumberFormat('@');
+      r.setValues(rows);
+    }
+    Logger.log(y + '年: ' + rows.length + '行を移しました');
+  }
+  sh.getRange(2, 1, n, sh.getLastColumn()).clearContent();
+  Logger.log('元のシートの記録を消しました(見出しは残っています)');
 }

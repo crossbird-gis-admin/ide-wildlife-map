@@ -126,6 +126,11 @@ dl.kv dd{margin:0;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:an
 .rlabel{font-size:12px;color:#26322c;font-weight:700;white-space:nowrap;text-shadow:0 0 3px #fff,0 0 3px #fff,0 0 2px #fff;pointer-events:none;transform:translate(-50%,-50%);letter-spacing:.06em}
 .legend{background:#fff;color:#3b4741;border:1px solid #c9d1c8;border-radius:6px;padding:6px 8px;font-size:11.5px;display:flex;flex-direction:column;gap:3px}
 .legend span{display:flex;align-items:center;gap:6px}
+.years{background:#fff;color:#26322c;border:1px solid #c9d1c8;border-radius:6px;padding:6px 9px;font-size:12.5px;display:flex;flex-direction:column;gap:2px;min-width:96px;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.years b{font-size:11.5px;color:#5b6862;font-weight:700;margin-bottom:2px}
+.years label{display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap}
+.years label small{margin-left:auto;color:#7a857f;padding-left:8px}
+.years .yall{border-top:1px solid #e3e8e2;margin-top:3px;padding-top:3px;color:#5b6862;font-size:11.5px}
 .legend i{width:14px;height:10px;display:inline-block;border:1.5px solid}
 .status{position:absolute;right:12px;bottom:24px;z-index:800;background:var(--surface);border:1px solid var(--line);padding:6px 10px;border-radius:6px;font-size:12px;color:var(--muted)}
 
@@ -138,6 +143,8 @@ dl.kv dd{margin:0;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:an
   aside{border-left:0;border-top:1px solid var(--line);max-height:42vh}
   aside.open{max-height:none;position:fixed;inset:0;z-index:900;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
   .tally{display:none}
+  .years{font-size:11.5px;padding:4px 7px;min-width:0}
+  .years b{display:none}
 }
 @media (prefers-reduced-motion:reduce){*,*::after{transition:none!important;animation:none!important}}
 </style>
@@ -196,7 +203,7 @@ const store={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.
 document.title=CFG.TITLE;$("#title").textContent=CFG.TITLE;$("#subtitle").textContent=CFG.SUBTITLE;
 $("#demo").hidden=!!API;
 
-let state={on:new Set(SPECIES.map(s=>s.k)),period:store.get("ide-period","30"),rows:[]};
+let state={on:new Set(SPECIES.map(s=>s.k)),period:store.get("ide-period","30"),rows:[],yoff:new Set(store.get("ide-yoff",[]))};   // yoff: 表示しない年
 const myKeys=()=>store.get("ide-keys",{});   // 自分が投稿した記録の id → 削除キー
 
 /* ---------- 絞り込み ---------- */
@@ -271,16 +278,36 @@ const legend=L.control({position:"bottomleft"});
 legend.onAdd=()=>{const d=L.DomUtil.create("div","legend");d.innerHTML=`<span><i style="background:${css("--paddy")}55;border-color:${css("--paddy")}"></i>田</span><span><i style="background:${css("--field")}55;border-color:${css("--field")}"></i>畑</span><span><i style="border:0;border-top:3.5px dashed ${css("--rcom")};height:0"></i>農業集落の境</span><span><i style="border:0;border-top:5px solid ${css("--village")};height:0"></i>旧伊手村</span>`;return d};
 legend.addTo(map);
 
+/* 年ごとのレイヤー(シート「出没記録_2025」などに対応)。データにある年だけを並べる */
+const yearCtl=L.control({position:"topleft"});
+yearCtl.onAdd=()=>{const d=L.DomUtil.create("div","years");d.id="years";L.DomEvent.disableClickPropagation(d);L.DomEvent.disableScrollPropagation(d);return d};
+yearCtl.addTo(map);
+function buildYears(){
+  const box=$("#years");if(!box)return;
+  const cnt={};for(const r of state.rows)if(r.yr)cnt[r.yr]=(cnt[r.yr]||0)+1;
+  const ys=Object.keys(cnt).sort().reverse();
+  box.hidden=ys.length<1;
+  box.innerHTML=`<b>年ごとの表示</b>`+ys.map(y=>`<label><input type="checkbox" data-y="${y}" ${state.yoff.has(y)?"":"checked"}>${y}年<small>${cnt[y]}</small></label>`).join("")
+    +(ys.length>1?`<label class="yall"><input type="checkbox" data-y="*" ${ys.every(y=>!state.yoff.has(y))?"checked":""}>すべての年</label>`:"");
+  box.querySelectorAll("input").forEach(i=>i.onchange=()=>{
+    const y=i.dataset.y;
+    if(y==="*")ys.forEach(v=>i.checked?state.yoff.delete(v):state.yoff.add(v));else i.checked?state.yoff.delete(y):state.yoff.add(y);
+    store.set("ide-yoff",[...state.yoff]);
+    if(state.period!=="all"){state.period="all";$("#period").value="all";store.set("ide-period","all")}   // 年で選ぶときは期間で切らない
+    render();
+  });
+}
+
 /* ---------- 記録 ---------- */
 function fromApi(o){   // シートの1行 → 画面で使う形
   const at=String(o["見た日時"]||"").replace(" ","T");
   return {id:o.id,sp:SPK[o["動物"]]||"other",spOther:o["動物名(その他)"]||"",kind:o["内容"]||"",n:+o["頭数"]||0,
-    atMs:new Date(at).getTime()||0,ku:o["集落"]||"",m:o["地目"]||"",fid:o.fid||"",lat:+o.lat,lng:+o.lng,
+    atMs:new Date(at).getTime()||0,yr:(String(o["見た日時"]||"").match(/^\d{4}/)||[""])[0],ku:o["集落"]||"",m:o["地目"]||"",fid:o.fid||"",lat:+o.lat,lng:+o.lng,
     note:o["メモ"]||"",photo:o["写真ID"]||"",who:o["投稿者"]||""};
 }
 function visibleRows(){
   const now=Date.now(),lim=state.period==="all"?Infinity:(+state.period)*864e5;
-  return state.rows.filter(r=>state.on.has(r.sp)&&now-(r.atMs||0)<=lim).sort((a,b)=>(b.atMs||0)-(a.atMs||0));
+  return state.rows.filter(r=>state.on.has(r.sp)&&!state.yoff.has(r.yr)&&now-(r.atMs||0)<=lim).sort((a,b)=>(b.atMs||0)-(a.atMs||0));
 }
 const pad=n=>String(n).padStart(2,"0");
 function fmt(ms){if(!ms)return"";const d=new Date(ms);return`${d.getMonth()+1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`}
@@ -303,6 +330,7 @@ function drawMarks(){
 }
 const photoUrl=id=>`https://drive.google.com/thumbnail?id=${encodeURIComponent(id)}&sz=w1200`;
 function render(){
+  buildYears();
   const rows=visibleRows();
   $("#count").textContent=`${rows.length}件`;
   const t={};for(const r of rows)t[r.sp]=(t[r.sp]||0)+1;
@@ -475,6 +503,7 @@ function openForm(){
       const k=myKeys();k[j.row.id]=key;store.set("ide-keys",k);
       const row=fromApi(j.row);state.rows.push(row);
       if(state.period!=="all"&&Date.now()-row.atMs>(+state.period)*864e5){state.period="all";$("#period").value="all"}
+      if(state.yoff.has(row.yr)){state.yoff.delete(row.yr);store.set("ide-yoff",[...state.yoff])}
       if(!state.on.has(row.sp)){state.on.add(row.sp);$("#chk-"+row.sp).checked=true;syncAll()}
       draft=null;closeSheet();render();
     }catch(e){
