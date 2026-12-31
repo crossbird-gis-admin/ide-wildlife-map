@@ -71,6 +71,10 @@ aside{background:var(--surface);border-left:1px solid var(--line);display:flex;f
 .empty strong{color:var(--fg);display:block;margin-bottom:4px}
 .panel-foot{padding:12px 16px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
 .row2{display:flex;gap:6px}
+.adminbar{background:#7a2e1f;color:#fff;padding:7px 16px;font-size:13px;display:flex;align-items:center;gap:10px}
+.adminbar button{margin-left:auto;background:none;border:1px solid currentColor;color:inherit;border-radius:999px;padding:2px 10px;cursor:pointer;font-size:12px}
+.modetag{display:inline-block;margin-left:8px;font-size:11px;font-weight:700;padding:1px 8px;border-radius:999px;background:var(--line);color:var(--fg);vertical-align:middle}
+body.view .panel-foot .row2,body.view #gpsBtn{display:none}
 .row2 .btn{flex:1}
 .btn{border:0;border-radius:8px;padding:10px 12px;font-weight:700;cursor:pointer;background:var(--accent);color:var(--accent-fg);font-size:14px}
 .btn.ghost{background:transparent;color:var(--fg);border:1px solid var(--line);font-weight:500}
@@ -165,6 +169,7 @@ dl.kv dd{margin:0;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:an
     <div class="status" id="status">地図を読み込んでいます…</div>
   </div>
   <aside id="aside">
+    <div class="adminbar" id="adminBar" hidden><span id="adminTxt">管理者モード</span><button type="button" id="adminOut">終了</button></div>
     <div id="listView">
       <div class="panel-head"><h2>出没の記録</h2><span class="count" id="count"></span></div>
       <div class="tally" id="tally"></div>
@@ -186,6 +191,9 @@ dl.kv dd{margin:0;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:an
 "use strict";
 const CFG = Object.assign({API_URL:"",TITLE:"伊手 鳥獣出没マップ",SUBTITLE:"",REFRESH_SEC:60}, window.CONFIG||{});
 const API = (CFG.API_URL||"").trim();
+// 画面の種類: ?mode=view 閲覧だけ / (なし) 入力 / ?mode=admin 管理者(どの記録も編集・削除)
+const MODE = (new URLSearchParams(location.search).get("mode")||"input").toLowerCase();
+let adminKey = "";   // 確認済みの管理者パスワード(このタブの間だけ覚える)
 const SPECIES=[{k:"bear",n:"クマ"},{k:"deer",n:"シカ"},{k:"boar",n:"イノシシ"},{k:"monkey",n:"サル"},{k:"other",n:"その他"}];
 const SPN=Object.fromEntries(SPECIES.map(s=>[s.k,s.n]));
 const BEAR_SVG='<svg class="bear-ico" viewBox="0 0 24 24" aria-hidden="true"><circle class="b" cx="5.6" cy="6.2" r="3.4"/><circle class="b" cx="18.4" cy="6.2" r="3.4"/><ellipse class="b" cx="12" cy="13.4" rx="8.6" ry="8"/><circle class="e" cx="8.6" cy="11.3" r="1.25"/><circle class="e" cx="15.4" cy="11.3" r="1.25"/><ellipse class="s" cx="12" cy="16.3" rx="3.9" ry="3"/><ellipse class="n" cx="12" cy="15.1" rx="1.6" ry="1.1"/></svg>';
@@ -202,6 +210,8 @@ const store={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.
 
 document.title=CFG.TITLE;$("#title").textContent=CFG.TITLE;$("#subtitle").textContent=CFG.SUBTITLE;
 $("#demo").hidden=!!API;
+if(MODE==="view"){document.body.classList.add("view");$("#title").insertAdjacentHTML("beforeend",'<span class="modetag">閲覧</span>')}
+if(MODE==="admin")$("#title").insertAdjacentHTML("beforeend",'<span class="modetag">管理</span>');
 
 let state={on:new Set(SPECIES.map(s=>s.k)),period:store.get("ide-period","30"),rows:[],years:[],yoff:new Set(store.get("ide-yoff",[]))};   // yoff: 表示しない年
 const myKeys=()=>store.get("ide-keys",{});   // 自分が投稿した記録の id → 削除キー
@@ -302,7 +312,7 @@ function buildYears(){
 function fromApi(o){   // シートの1行 → 画面で使う形
   const at=String(o["見た日時"]||"").replace(" ","T");
   return {id:o.id,sp:SPK[o["動物"]]||"other",spOther:o["動物名(その他)"]||"",kind:o["内容"]||"",n:+o["頭数"]||0,
-    atMs:new Date(at).getTime()||0,yr:String(o["年"]||(String(o["見た日時"]||"").match(/^\d{4}/)||[""])[0]),ku:o["集落"]||"",m:o["地目"]||"",fid:o.fid||"",lat:+o.lat,lng:+o.lng,
+    atMs:new Date(at).getTime()||0,atStr:at.slice(0,16),yr:String(o["年"]||(String(o["見た日時"]||"").match(/^\d{4}/)||[""])[0]),ku:o["集落"]||"",m:o["地目"]||"",fid:o.fid||"",lat:+o.lat,lng:+o.lng,
     note:o["メモ"]||"",photo:o["写真ID"]||"",who:o["投稿者"]||""};
 }
 function visibleRows(){
@@ -410,8 +420,26 @@ function openDetail(id){
       ${r.note?`<dt>メモ</dt><dd style="white-space:pre-wrap">${esc(r.note)}</dd>`:""}
     </dl>
     <a class="ext" href="${gsiLink}" target="_blank" rel="noopener">この地点を地理院地図で開く ↗</a>
-    ${key?`<div id="delArea"><button class="danger" type="button" id="delBtn">この記録を削除</button></div>`:""}`;
+    ${adminKey?`<div id="admArea" style="display:flex;gap:8px"><button class="btn ghost" type="button" id="admEdit">編集する</button><button class="danger" type="button" id="admDel">削除する(管理者)</button></div>`
+      :key?`<div id="delArea"><button class="danger" type="button" id="delBtn">この記録を削除</button></div>`:""}`;
   openSheet(`${SPN[r.sp]}の${r.kind.replace(/\(.*\)/,"")||"記録"}`,box);
+  if(adminKey){
+    $("#admEdit").onclick=()=>{
+      draft={edit:r.id,sp:r.sp,kind:r.kind,lat:r.lat,lng:r.lng,ku:r.ku,m:r.m,fid:r.fid,r:r.ku?1:null,n:r.n,at:r.atStr,note:r.note,other:r.spOther,who:r.who};
+      clearPick();pickMarker=L.circleMarker([r.lat,r.lng],{renderer:canvas,radius:11,color:css("--pick"),weight:3,fill:false}).addTo(map);
+      openForm();
+    };
+    $("#admDel").onclick=()=>{
+      $("#admArea").outerHTML=`<div id="admArea"><div class="note" style="margin-bottom:6px">地図から消します(シートの「状態」が「削除」になるだけなので、シートで消せば元に戻ります)。</div><div style="display:flex;gap:8px"><button class="danger" type="button" id="admYes">削除する</button><button class="btn ghost" type="button" id="admNo">やめる</button></div></div>`;
+      $("#admNo").onclick=()=>openDetail(id);
+      $("#admYes").onclick=async()=>{
+        $("#admYes").disabled=true;
+        try{const j=await api({action:"admin_delete",id,admin:adminKey});if(!j.ok)throw new Error(j.error);
+          state.rows=state.rows.filter(x=>x.id!==id);closeSheet();render()}
+        catch(e){$("#admArea").innerHTML=`<div class="err">削除できませんでした(${esc(e.message||"通信エラー")})。</div>`}
+      };
+    };
+  }
   const del=$("#delBtn");
   if(del)del.onclick=()=>{
     $("#delArea").innerHTML=`<div class="note" style="margin-bottom:6px">削除すると元に戻せません。</div><div style="display:flex;gap:8px"><button class="danger" type="button" id="delYes">削除する</button><button class="btn ghost" type="button" id="delNo">やめる</button></div>`;
@@ -463,18 +491,18 @@ function openForm(){
   f.innerHTML=`
     <div class="where">場所:${where}<br><span class="note">${draft.lat.toFixed(5)}, ${draft.lng.toFixed(5)}${draft.acc?`(誤差 約${draft.acc}m)`:""}</span> <button type="button" class="linkbtn" id="rePick">地図で選び直す</button></div>
     <div class="field"><span class="lab">動物</span><div class="seg" id="segSp">${SPECIES.map(s=>`<button type="button" data-v="${s.k}" style="--c:var(--${s.k})" aria-pressed="${draft.sp===s.k}">${dotHtml(s.k)}${s.n}</button>`).join("")}</div></div>
-    <div class="field" id="otherWrap" ${draft.sp==="other"?"":"hidden"}><label for="fOther">動物の名前</label><input type="text" id="fOther" maxlength="30" placeholder="例:カモシカ、ハクビシン"></div>
+    <div class="field" id="otherWrap" ${draft.sp==="other"?"":"hidden"}><label for="fOther">動物の名前</label><input type="text" id="fOther" maxlength="30" placeholder="例:カモシカ、ハクビシン" value="${draft.edit?esc(draft.other||""):""}"></div>
     <div class="field"><span class="lab">内容</span><div class="seg" id="segKind">${KINDS.map(k=>`<button type="button" data-v="${k}" aria-pressed="${draft.kind===k}">${k}</button>`).join("")}</div></div>
     <div style="display:grid;grid-template-columns:90px minmax(0,1fr);gap:10px">
-      <div class="field"><label for="fN">頭数</label><input type="number" id="fN" min="0" max="99" value="1" inputmode="numeric"></div>
-      <div class="field"><label for="fAt">見た日時</label><input type="datetime-local" id="fAt" value="${localNow()}"></div>
+      <div class="field"><label for="fN">頭数</label><input type="number" id="fN" min="0" max="99" value="${draft.edit?esc(String(draft.n)):1}" inputmode="numeric"></div>
+      <div class="field"><label for="fAt">見た日時</label><input type="datetime-local" id="fAt" value="${draft.edit?esc(draft.at):localNow()}"></div>
     </div>
-    <div class="field"><label for="fNote">メモ</label><textarea id="fNote" maxlength="400" placeholder="例:親子2頭。道路を横断して東の林へ。"></textarea></div>
-    <div class="field"><label for="fPhoto">写真(任意・1枚)</label><input type="file" id="fPhoto" accept="image/*"><div id="photoPrev" style="margin-top:8px"></div><div class="note">送信前に自動で縮小します。人の顔や車のナンバーが写らないようにしてください。</div></div>
-    <div class="field"><label for="fWho">お名前・組(任意)</label><input type="text" id="fWho" maxlength="20" placeholder="例:前沢 2組 佐藤" value="${esc(store.get("ide-who",""))}"></div>
+    <div class="field"><label for="fNote">メモ</label><textarea id="fNote" maxlength="400" placeholder="例:親子2頭。道路を横断して東の林へ。">${draft.edit?esc(draft.note||""):""}</textarea></div>
+    <div class="field" ${draft.edit?"hidden":""}><label for="fPhoto">写真(任意・1枚)</label><input type="file" id="fPhoto" accept="image/*"><div id="photoPrev" style="margin-top:8px"></div><div class="note">送信前に自動で縮小します。人の顔や車のナンバーが写らないようにしてください。</div></div>
+    <div class="field"><label for="fWho">お名前・組(任意)</label><input type="text" id="fWho" maxlength="20" placeholder="例:前沢 2組 佐藤" value="${esc(draft.edit?draft.who||"":store.get("ide-who",""))}"></div>
     <div id="formErr" class="err" hidden></div>
-    <button class="btn" type="submit" id="fSubmit">この内容で投稿</button>`;
-  openSheet("出没を投稿",f);
+    <button class="btn" type="submit" id="fSubmit">${draft.edit?"変更を保存":"この内容で投稿"}</button>`;
+  openSheet(draft.edit?"記録を編集(管理者)":"出没を投稿",f);
   $("#rePick").onclick=startPick;
   const seg=(id,key,after)=>$(id).querySelectorAll("button").forEach(b=>b.onclick=()=>{draft[key]=b.dataset.v;$(id).querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",x===b));after&&after()});
   seg("#segSp","sp",()=>{$("#otherWrap").hidden=draft.sp!=="other"});seg("#segKind","kind");
@@ -492,11 +520,20 @@ function openForm(){
     if(!atStr||isNaN(atMs)){err.textContent="見た日時を入れてください。";err.hidden=false;return}
     if(atMs>Date.now()+36e5){err.textContent="見た日時が未来になっています。";err.hidden=false;return}
     const btn=$("#fSubmit");btn.disabled=true;btn.textContent="送信しています…";
-    const who=$("#fWho").value.trim();store.set("ide-who",who);
+    const who=$("#fWho").value.trim();if(!draft.edit)store.set("ide-who",who);
     const key=Array.from(crypto.getRandomValues(new Uint8Array(18)),b=>b.toString(16).padStart(2,"0")).join("");
     const record={"見た日時":atStr.replace("T"," "),"動物":SPN[draft.sp],"動物名(その他)":draft.sp==="other"?$("#fOther").value.trim():"",
       "内容":draft.kind,"頭数":$("#fN").value,"集落":draft.ku||"","地目":draft.m||"",fid:draft.fid||"",
       lat:+draft.lat.toFixed(6),lng:+draft.lng.toFixed(6),"メモ":$("#fNote").value.trim(),"投稿者":who};
+    if(draft.edit){
+      try{
+        const j=await api({action:"admin_update",id:draft.edit,record,admin:adminKey});
+        if(!j.ok)throw new Error(j.error||"保存できませんでした");
+        const row=fromApi(j.row),i=state.rows.findIndex(x=>x.id===row.id);if(i>=0)state.rows[i]=row;
+        const id=row.id;draft=null;closeSheet();render();openDetail(id);
+      }catch(e){btn.disabled=false;btn.textContent="変更を保存";err.textContent=e.message||"保存できませんでした";err.hidden=false}
+      return;
+    }
     try{
       const j=await api({action:"add",record,photo,key});
       if(!j.ok)throw new Error(j.error||"送信できませんでした");
@@ -528,6 +565,33 @@ function shrink(file){
     img.onerror=()=>{URL.revokeObjectURL(url);ng(new Error("bad_image"))};
     img.src=url;
   });
+}
+
+/* 管理者モード: パスワードを確かめてから、詳細に「編集」「削除」を出す */
+function adminLogin(msg){
+  const f=document.createElement("form");f.style.cssText="display:flex;flex-direction:column;gap:12px";
+  f.innerHTML=`<div class="note">担当者用の画面です。管理者のパスワードを入れると、どの記録も編集・削除できます。</div>
+    <div class="field"><label for="admPw">管理者のパスワード</label><input type="password" id="admPw" autocomplete="current-password"></div>
+    <div class="err" id="admErr" ${msg?"":"hidden"}>${esc(msg||"")}</div>
+    <button class="btn" type="submit" id="admGo">確認する</button>
+    <a class="ext" href="./">入力の画面へ戻る</a>`;
+  openSheet("管理者の確認",f);setTimeout(()=>$("#admPw")&&$("#admPw").focus(),50);
+  f.onsubmit=async ev=>{
+    ev.preventDefault();const pw=$("#admPw").value;if(!pw)return;
+    $("#admGo").disabled=true;$("#admGo").textContent="確認しています…";
+    try{const j=await api({action:"admin_check",admin:pw});
+      if(!j.ok)return adminLogin("パスワードが違います(続けて間違えると、しばらく受け付けなくなります)。");
+      adminKey=pw;try{sessionStorage.setItem("ide-admin",pw)}catch(_){}
+      closeSheet();$("#adminBar").hidden=false;
+    }catch(e){adminLogin("確認できませんでした。電波の良い場所でもう一度お試しください。")}
+  };
+}
+if(MODE==="admin"){
+  $("#adminOut").onclick=()=>{adminKey="";try{sessionStorage.removeItem("ide-admin")}catch(_){}location.href="./"};
+  let saved="";try{saved=sessionStorage.getItem("ide-admin")||""}catch(_){}
+  if(!API)$("#authNote").textContent="お試しモードでは管理者の操作はできません。";
+  else if(saved)api({action:"admin_check",admin:saved}).then(j=>{if(j.ok){adminKey=saved;$("#adminBar").hidden=false}else adminLogin()}).catch(()=>adminLogin());
+  else adminLogin();
 }
 
 buildFilters();render();load();
